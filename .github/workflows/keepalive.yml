@@ -9,5 +9,14 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping health endpoint
-        run: curl -fsS --max-time 30 https://glory-bot-fsww.onrender.com/health
+      - name: Wake and ping health endpoint
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 https://glory-bot-fsww.onrender.com/health || true)
+            echo "attempt $i: HTTP $code"
+            if [ "$code" = "200" ]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1

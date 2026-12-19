@@ -18,6 +18,11 @@ ALLOWED = {x.strip() for x in os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "").sp
 STATE_GH_TOKEN = os.environ.get("STATE_GH_TOKEN", "").strip()
 STATE_GH_REPO = os.environ.get("STATE_GH_REPO", "cutexora/glory-bot-state").strip()
 STATE_GH_BRANCH = os.environ.get("STATE_GH_BRANCH", "main").strip()
+KEEPALIVE_URL = os.environ.get("KEEPALIVE_URL", "").strip()
+if not KEEPALIVE_URL:
+    _render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if _render_url:
+        KEEPALIVE_URL = _render_url + "/health"
 GH_API = "https://api.github.com"
 STATE_FILES = ("accounts.json", "accounts.txt", "token_cache.json", "devices.json", "clan_state.json", "codexgojo.json")
 
@@ -163,6 +168,22 @@ async def state_sync_loop():
     while True:
         await asyncio.sleep(15)
         await backup_state()
+
+
+async def keepalive_loop():
+    if not KEEPALIVE_URL:
+        print("[keepalive] disabled (no KEEPALIVE_URL / RENDER_EXTERNAL_URL)", flush=True)
+        return
+    print(f"[keepalive] target {KEEPALIVE_URL}", flush=True)
+    await asyncio.sleep(60)
+    while True:
+        try:
+            async with HTTP.get(KEEPALIVE_URL, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                if r.status >= 400:
+                    print(f"[keepalive] HTTP {r.status}", flush=True)
+        except Exception as e:
+            print(f"[keepalive] {type(e).__name__}: {e}", flush=True)
+        await asyncio.sleep(240)
 
 
 async def health(request):
@@ -542,13 +563,15 @@ async def main_loop():
     await restore_state()
     offset = 0
     sync_task = asyncio.create_task(state_sync_loop())
+    keep_task = asyncio.create_task(keepalive_loop())
     print("Bot started", flush=True)
     try:
         while True:
             try:
                 res = await tg("getUpdates", params={"timeout": 30, "offset": offset, "allowed_updates": json.dumps(["message", "callback_query"])})
                 if not res.get("ok"):
-                    await asyncio.sleep(2)
+                    print(f"[poll] getUpdates failed: {res.get('description')}", flush=True)
+                    await asyncio.sleep(3)
                     continue
                 for upd in res.get("result", []):
                     offset = max(offset, int(upd["update_id"]) + 1)
@@ -558,6 +581,7 @@ async def main_loop():
                 await asyncio.sleep(2)
     finally:
         sync_task.cancel()
+        keep_task.cancel()
         proc = ACTIVE.get("proc")
         if proc is not None and proc.returncode is None:
             try:
