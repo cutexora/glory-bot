@@ -1,0 +1,17 @@
+services:
+  - type: worker
+    name: glory-bot
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeploy: true
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ALLOWED_CHAT_IDS
+        sync: false
+    disk:
+      name: glory-data
+      mountPath: /data
+      sizeGB: 1
