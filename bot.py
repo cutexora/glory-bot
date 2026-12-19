@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import collections
 import json
 import os
@@ -7,12 +8,18 @@ import signal
 import sys
 import time
 import aiohttp
+from aiohttp import web
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 API_BASE = f"https://api.telegram.org/bot{TOKEN}"
 APP_DIR = os.environ.get("APP_DIR", "/data/app")
 PAYLOAD_DIR = os.environ.get("PAYLOAD_DIR", "/opt/payload")
 ALLOWED = {x.strip() for x in os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if x.strip()}
+STATE_GH_TOKEN = os.environ.get("STATE_GH_TOKEN", "").strip()
+STATE_GH_REPO = os.environ.get("STATE_GH_REPO", "cutexora/glory-bot-state").strip()
+STATE_GH_BRANCH = os.environ.get("STATE_GH_BRANCH", "main").strip()
+GH_API = "https://api.github.com"
+STATE_FILES = ("accounts.json", "accounts.txt", "token_cache.json", "devices.json", "clan_state.json", "codexgojo.json")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 REGIONS = [
@@ -26,6 +33,9 @@ HTTP = None
 LOG_BUF = collections.deque(maxlen=500)
 ACTIVE = {"proc": None, "kind": None, "chat": None, "starting": False}
 STATE = {}
+STATE_LOCK = asyncio.Lock()
+STATE_SHA = None
+STATE_LAST = None
 
 
 def clean(s):
@@ -40,6 +50,7 @@ def allowed(chat_id):
 def child_env():
     env = dict(os.environ)
     env.pop("TELEGRAM_BOT_TOKEN", None)
+    env.pop("STATE_GH_TOKEN", None)
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
@@ -54,6 +65,125 @@ def seed_files():
         if os.path.isfile(src) and not os.path.exists(dst):
             with open(src, "rb") as rf, open(dst, "wb") as wf:
                 wf.write(rf.read())
+
+
+def state_headers():
+    return {
+        "Authorization": f"token {STATE_GH_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "codexgojo-render-bot",
+    }
+
+
+async def restore_state():
+    global STATE_SHA, STATE_LAST
+    if not STATE_GH_TOKEN or not STATE_GH_REPO:
+        return
+    os.makedirs(APP_DIR, exist_ok=True)
+    url = f"{GH_API}/repos/{STATE_GH_REPO}/contents/state.json"
+    try:
+        async with HTTP.get(url, params={"ref": STATE_GH_BRANCH}, headers=state_headers()) as r:
+            if r.status == 404:
+                print("[state] no saved state yet", flush=True)
+                return
+            if r.status != 200:
+                print(f"[state] restore HTTP {r.status}", flush=True)
+                return
+            j = await r.json()
+        STATE_SHA = j.get("sha")
+        raw = None
+        if j.get("content"):
+            raw = base64.b64decode(j["content"])
+        elif j.get("download_url"):
+            async with HTTP.get(j["download_url"], headers=state_headers()) as r:
+                if r.status == 200:
+                    raw = await r.read()
+        if not raw:
+            return
+        bundle = json.loads(raw.decode("utf-8"))
+        restored = 0
+        for name in STATE_FILES:
+            if name not in bundle:
+                continue
+            data = base64.b64decode(bundle[name])
+            dst = os.path.join(APP_DIR, name)
+            with open(dst + ".restore", "wb") as f:
+                f.write(data)
+            os.replace(dst + ".restore", dst)
+            restored += 1
+        STATE_LAST = json.dumps({k: bundle[k] for k in STATE_FILES if k in bundle}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        print(f"[state] restored {restored} file(s)", flush=True)
+    except Exception as e:
+        print(f"[state] restore failed: {e}", flush=True)
+
+
+async def backup_state(force=False):
+    global STATE_SHA, STATE_LAST
+    if not STATE_GH_TOKEN or not STATE_GH_REPO or HTTP is None:
+        return
+    async with STATE_LOCK:
+        try:
+            bundle = {}
+            for name in STATE_FILES:
+                p = os.path.join(APP_DIR, name)
+                if os.path.isfile(p):
+                    with open(p, "rb") as f:
+                        bundle[name] = base64.b64encode(f.read()).decode("ascii")
+            raw = json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            if not force and raw == STATE_LAST:
+                return
+            content = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+            url = f"{GH_API}/repos/{STATE_GH_REPO}/contents/state.json"
+            for attempt in range(3):
+                payload = {"message": "Sync CODEXGOJO state", "content": content, "branch": STATE_GH_BRANCH}
+                if STATE_SHA:
+                    payload["sha"] = STATE_SHA
+                async with HTTP.put(url, headers=state_headers(), json=payload) as r:
+                    if r.status in (200, 201):
+                        j = await r.json()
+                        STATE_SHA = (j.get("content") or {}).get("sha") or STATE_SHA
+                        STATE_LAST = raw
+                        print(f"[state] backed up {len(bundle)} file(s)", flush=True)
+                        return
+                    body = (await r.read()).decode("utf-8", errors="replace")[:160]
+                    print(f"[state] backup HTTP {r.status}: {body}", flush=True)
+                    if r.status not in (404, 409, 422):
+                        return
+                async with HTTP.get(url, params={"ref": STATE_GH_BRANCH}, headers=state_headers()) as r:
+                    if r.status == 200:
+                        j = await r.json()
+                        STATE_SHA = j.get("sha")
+                    else:
+                        STATE_SHA = None
+        except Exception as e:
+            print(f"[state] backup failed: {e}", flush=True)
+
+
+async def state_sync_loop():
+    while True:
+        await asyncio.sleep(15)
+        await backup_state()
+
+
+async def health(request):
+    return web.Response(text="ok")
+
+
+async def root(request):
+    return web.Response(text="CODEXGOJO bot online")
+
+
+async def start_web():
+    app = web.Application()
+    app.router.add_get("/", root)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"[web] listening on 0.0.0.0:{port}", flush=True)
+    return runner
 
 
 async def tg(method, payload=None, params=None):
@@ -202,6 +332,7 @@ async def run_scripted(chat_id, label, script, timeout=1800):
     finally:
         if ACTIVE.get("proc") is proc:
             ACTIVE.update(proc=None, kind=None, chat=None, starting=False)
+    await backup_state()
     tail = "\n".join(list(LOG_BUF)[-90:])
     if not tail:
         tail = "(no output)"
@@ -218,6 +349,7 @@ async def watch_long(proc, chat_id, label):
     finally:
         if ACTIVE.get("proc") is proc:
             ACTIVE.update(proc=None, kind=None, chat=None)
+    await backup_state()
     tail = "\n".join(list(LOG_BUF)[-80:])
     await send_long(chat_id, f"🏁 {label} stopped/finished (exit {rc})\n\n{tail}", main_menu())
 
@@ -406,7 +538,10 @@ async def main_loop():
         sys.exit(1)
     seed_files()
     HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=50))
+    runner = await start_web()
+    await restore_state()
     offset = 0
+    sync_task = asyncio.create_task(state_sync_loop())
     print("Bot started", flush=True)
     try:
         while True:
@@ -422,6 +557,15 @@ async def main_loop():
                 print(f"[poll] {e}", flush=True)
                 await asyncio.sleep(2)
     finally:
+        sync_task.cancel()
+        proc = ACTIVE.get("proc")
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        await backup_state()
+        await runner.cleanup()
         await HTTP.close()
 
 
